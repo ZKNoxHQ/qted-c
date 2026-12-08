@@ -1,5 +1,5 @@
-/* QtEd, P-521 (this project), wolfSSL P-521 and libsecp256k1: same compiler, same flags, same core,
- * same timing loop.
+/* QtEd, P-521 and Ed448 (this project), wolfSSL P-521 and Ed448, libdecaf Ed448 and libsecp256k1: same
+ * compiler, same flags, same core, same timing loop.
  *
  * Every operation goes from serialized inputs to serialized outputs unless the line says "parsed".
  * Each measure is the median (and the minimum) over BATCHES batches; inputs cycle through SETS distinct
@@ -8,12 +8,17 @@
 #define _GNU_SOURCE
 #include "../src/qted.h"
 #include "../p521/p521.h"
+#include "../ed448/ed448.h"
+#include <goldilocks/ed448.h>
+#include <goldilocks/point_448.h>
 #include <secp256k1.h>
 #include <secp256k1_ecdh.h>
 #include <secp256k1_extrakeys.h>
 #include <secp256k1_schnorrsig.h>
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/ecc.h>
+#include <wolfssl/wolfcrypt/ed448.h>
+#include <wolfssl/wolfcrypt/curve448.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/version.h>
 #include <stdint.h>
@@ -40,6 +45,11 @@ static qted_keypair q_kp[SETS];
 
 static uint8_t p_sk[SETS][66], p_pk[SETS][132], p_ecdsa[SETS][132], p_schnorr[SETS][198];
 static p521_keypair p_kp[SETS];
+
+static uint8_t e_sk[SETS][57], e_pk[SETS][57], e_sig[SETS][114], x_k[SETS][56], x_pub[SETS][56];
+static ed448_keypair e_kp[SETS];
+static ed448_key we_key[SETS];
+static curve448_key wx_key[SETS];
 
 static WC_RNG w_rng;
 static ecc_key w_key[SETS];                      /* private keys, imported once (as a key pair) */
@@ -105,6 +115,32 @@ static int w_ecdh(uint8_t secret[66], ecc_key *priv, const uint8_t pk[132])
     return res;
 }
 
+/* wolfSSL Ed448 and X448, bytes to bytes */
+static int we_pubkey(uint8_t pk[57], const uint8_t sk[57])
+{
+    ed448_key k;
+    int r = wc_ed448_init(&k) == 0 && wc_ed448_import_private_only(sk, 57, &k) == 0 && wc_ed448_make_public(&k, pk, 57) == 0;
+    wc_ed448_free(&k);
+    return r;
+}
+static int we_verify(const uint8_t sig[114], const uint8_t *msg, size_t mlen, const uint8_t pk[57])
+{
+    ed448_key k;
+    int res = 0, r = wc_ed448_init(&k) == 0 && wc_ed448_import_public(pk, 57, &k) == 0
+                     && wc_ed448_verify_msg(sig, 114, msg, (word32)mlen, &res, &k, NULL, 0) == 0;
+    wc_ed448_free(&k);
+    return r && res == 1;
+}
+static int wx_shared(uint8_t out[56], curve448_key *priv, const uint8_t pk[56])
+{
+    curve448_key k;
+    word32 len = 56;
+    int r = wc_curve448_init(&k) == 0 && wc_curve448_import_public_ex(pk, 56, &k, EC448_LITTLE_ENDIAN) == 0
+            && wc_curve448_shared_secret_ex(priv, &k, out, &len, EC448_LITTLE_ENDIAN) == 0 && len == 56;
+    wc_curve448_free(&k);
+    return r;
+}
+
 static void setup(void)
 {
     ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
@@ -144,6 +180,32 @@ static void setup(void)
         ok &= secp256k1_ecdsa_signature_serialize_compact(ctx, s_ecdsa64[i], &s_ecdsa[i]);
         ok &= secp256k1_schnorrsig_sign32(ctx, s_schnorr64[i], msgs[i], &s_kp[i], NULL);
     }
+    for (unsigned i = 0; i < SETS; i++) {                   /* Ed448 and X448: the three implementations agree */
+        uint8_t s1[114], s2[114], s3[114];
+        word32 l = 114;
+        fill(e_sk[i], 57);
+        fill(x_k[i], 56);
+        ed448_keypair_create(&e_kp[i], e_sk[i]);
+        memcpy(e_pk[i], e_kp[i].pk, 57);
+        ok &= ed448_sign_keypair(e_sig[i], msgs[i], MSG_BYTES, NULL, 0, &e_kp[i]);
+        goldilocks_ed448_derive_public_key(s1, e_sk[i]);
+        ok &= we_pubkey(s2, e_sk[i]) && !memcmp(s1, e_pk[i], 57) && !memcmp(s2, e_pk[i], 57);
+        goldilocks_ed448_sign(s1, e_sk[i], e_pk[i], msgs[i], MSG_BYTES, 0, NULL, 0);
+        ok &= wc_ed448_init(&we_key[i]) == 0 && wc_ed448_import_private_key(e_sk[i], 57, e_pk[i], 57, &we_key[i]) == 0;
+        ok &= wc_ed448_sign_msg(msgs[i], MSG_BYTES, s2, &l, &we_key[i], NULL, 0) == 0;
+        ok &= !memcmp(s1, e_sig[i], 114) && !memcmp(s2, e_sig[i], 114);
+        memcpy(s3, e_sig[i], 114); s3[60] ^= 1;
+        ok &= goldilocks_ed448_verify(e_sig[i], e_pk[i], msgs[i], MSG_BYTES, 0, NULL, 0) == GOLDILOCKS_SUCCESS
+              && we_verify(e_sig[i], msgs[i], MSG_BYTES, e_pk[i]) && ed448_verify(e_sig[i], msgs[i], MSG_BYTES, NULL, 0, e_pk[i])
+              && !ed448_verify(s3, msgs[i], MSG_BYTES, NULL, 0, e_pk[i]);
+        x448_pubkey(x_pub[i], x_k[i]);
+        ok &= wc_curve448_init(&wx_key[i]) == 0 && wc_curve448_import_private_ex(x_k[i], 56, &wx_key[i], EC448_LITTLE_ENDIAN) == 0;
+    }
+    for (unsigned i = 0; i < SETS; i++) {
+        uint8_t a[56], b[56], c[56];
+        ok &= x448(a, x_k[i], x_pub[(i + 1) % SETS]) && goldilocks_x448(b, x_pub[(i + 1) % SETS], x_k[i]) == GOLDILOCKS_SUCCESS
+              && wx_shared(c, &wx_key[i], x_pub[(i + 1) % SETS]) && !memcmp(a, b, 56) && !memcmp(a, c, 56);
+    }
     for (unsigned i = 0; i < SETS; i++) {                   /* shared secrets of both P-521 implementations */
         uint8_t a[66], b[66];
         ok &= p521_ecdh(a, p_sk[i], p_pk[(i + 1) % SETS]) && w_ecdh(b, &w_key[i], p_pk[(i + 1) % SETS]) && !memcmp(a, b, 66);
@@ -168,6 +230,21 @@ static void w_keygen_op(unsigned i) { ok &= w_pubkey(out, p_sk[i]); }
 static void w_sign_op(unsigned i) { ok &= w_sign(out, digests[i], &w_key[i]); }
 static void w_verify_op(unsigned i) { ok &= w_verify(w_sig[i], digests[i], p_pk[i]); }
 static void w_ecdh_op(unsigned i) { ok &= w_ecdh(out, &w_key[i], p_pk[(i + 1) % SETS]); }
+
+static void e_keygen(unsigned i) { ed448_pubkey(out, e_sk[i]); }
+static void e_sign_kp(unsigned i) { ok &= ed448_sign_keypair(out, msgs[i], MSG_BYTES, NULL, 0, &e_kp[i]); }
+static void e_verify(unsigned i) { ok &= ed448_verify(e_sig[i], msgs[i], MSG_BYTES, NULL, 0, e_pk[i]); }
+static void e_x448(unsigned i) { ok &= x448(out, x_k[i], x_pub[(i + 1) % SETS]); }
+
+static void d_keygen(unsigned i) { goldilocks_ed448_derive_public_key(out, e_sk[i]); }
+static void d_sign(unsigned i) { goldilocks_ed448_sign(out, e_sk[i], e_pk[i], msgs[i], MSG_BYTES, 0, NULL, 0); }
+static void d_verify(unsigned i) { ok &= goldilocks_ed448_verify(e_sig[i], e_pk[i], msgs[i], MSG_BYTES, 0, NULL, 0) == GOLDILOCKS_SUCCESS; }
+static void d_x448(unsigned i) { ok &= goldilocks_x448(out, x_pub[(i + 1) % SETS], x_k[i]) == GOLDILOCKS_SUCCESS; }
+
+static void we_keygen(unsigned i) { ok &= we_pubkey(out, e_sk[i]); }
+static void we_sign(unsigned i) { word32 l = 114; ok &= wc_ed448_sign_msg(msgs[i], MSG_BYTES, out, &l, &we_key[i], NULL, 0) == 0; }
+static void we_verify_op(unsigned i) { ok &= we_verify(e_sig[i], msgs[i], MSG_BYTES, e_pk[i]); }
+static void wx_op(unsigned i) { ok &= wx_shared(out, &wx_key[i], x_pub[(i + 1) % SETS]); }
 
 static void s_keygen(unsigned i)
 {
@@ -218,45 +295,117 @@ static int cmp_double(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-typedef struct { double med_ns, min_ns, med_cycles; } result;
+/* The operations are timed in interleaved rounds: round b times one batch of every operation in turn,
+ * so that a change of the machine's speed during the run (shared virtual machine, frequency) affects all
+ * of them alike.  A ratio is the median over the rounds of the per-round ratio. */
+enum {
+    Q_KEYGEN, Q_SIGN, Q_VERIFY, Q_MUL,
+    P_KEYGEN, P_ECDSA_SIGN, P_ECDSA_VERIFY, P_SCHNORR_SIGN, P_SCHNORR_VERIFY, P_ECDH,
+    W_KEYGEN, W_SIGN, W_VERIFY, W_ECDH,
+    E_KEYGEN, E_SIGN, E_VERIFY, E_X448,
+    D_KEYGEN, D_SIGN, D_VERIFY, D_X448,
+    WE_KEYGEN, WE_SIGN, WE_VERIFY, WE_X448,
+    S_KEYGEN, S_ECDSA_SIGN, S_SCHNORR_SIGN, S_ECDSA_VERIFY, S_SCHNORR_VERIFY, S_ECDH,
+    NOPS
+};
+typedef struct {
+    const char *lib, *name;
+    void (*f)(unsigned);
+    unsigned iters, k;
+    double ns[BATCHES], cyc[BATCHES];
+} op;
+static op ops[NOPS] = {
+    [Q_KEYGEN] = {"QtEd", "keygen (seed -> public key)", q_keygen, 0, 0, {0}, {0}},
+    [Q_SIGN] = {"QtEd", "sign (key pair)", q_sign_kp, 0, 0, {0}, {0}},
+    [Q_VERIFY] = {"QtEd", "verify", q_verify, 0, 0, {0}, {0}},
+    [Q_MUL] = {"QtEd", "variable-base mult (validates point)", q_mul, 0, 0, {0}, {0}},
+    [P_KEYGEN] = {"P-521", "keygen (secret -> public key)", p_keygen, 0, 0, {0}, {0}},
+    [P_ECDSA_SIGN] = {"P-521", "ECDSA sign", p_ecdsa_sign, 0, 0, {0}, {0}},
+    [P_ECDSA_VERIFY] = {"P-521", "ECDSA verify", p_ecdsa_verify, 0, 0, {0}, {0}},
+    [P_SCHNORR_SIGN] = {"P-521", "Schnorr sign (key pair), as QtEd", p_schnorr_sign, 0, 0, {0}, {0}},
+    [P_SCHNORR_VERIFY] = {"P-521", "Schnorr verify, as QtEd", p_schnorr_verify, 0, 0, {0}, {0}},
+    [P_ECDH] = {"P-521", "ECDH (validates point)", p_ecdh, 0, 0, {0}, {0}},
+    [W_KEYGEN] = {"wolfSSL", "P-521 keygen (secret -> public key)", w_keygen_op, 0, 0, {0}, {0}},
+    [W_SIGN] = {"wolfSSL", "P-521 ECDSA sign (key pair)", w_sign_op, 0, 0, {0}, {0}},
+    [W_VERIFY] = {"wolfSSL", "P-521 ECDSA verify", w_verify_op, 0, 0, {0}, {0}},
+    [W_ECDH] = {"wolfSSL", "P-521 ECDH", w_ecdh_op, 0, 0, {0}, {0}},
+    [E_KEYGEN] = {"Ed448", "keygen (secret key -> public key)", e_keygen, 0, 0, {0}, {0}},
+    [E_SIGN] = {"Ed448", "sign (key pair)", e_sign_kp, 0, 0, {0}, {0}},
+    [E_VERIFY] = {"Ed448", "verify", e_verify, 0, 0, {0}, {0}},
+    [E_X448] = {"Ed448", "X448", e_x448, 0, 0, {0}, {0}},
+    [D_KEYGEN] = {"libdecaf", "Ed448 keygen", d_keygen, 0, 0, {0}, {0}},
+    [D_SIGN] = {"libdecaf", "Ed448 sign (secret and public key)", d_sign, 0, 0, {0}, {0}},
+    [D_VERIFY] = {"libdecaf", "Ed448 verify", d_verify, 0, 0, {0}, {0}},
+    [D_X448] = {"libdecaf", "X448", d_x448, 0, 0, {0}, {0}},
+    [WE_KEYGEN] = {"wolfSSL", "Ed448 keygen", we_keygen, 0, 0, {0}, {0}},
+    [WE_SIGN] = {"wolfSSL", "Ed448 sign (key pair)", we_sign, 0, 0, {0}, {0}},
+    [WE_VERIFY] = {"wolfSSL", "Ed448 verify", we_verify_op, 0, 0, {0}, {0}},
+    [WE_X448] = {"wolfSSL", "X448", wx_op, 0, 0, {0}, {0}},
+    [S_KEYGEN] = {"secp256k1", "keygen (secret -> public key)", s_keygen, 0, 0, {0}, {0}},
+    [S_ECDSA_SIGN] = {"secp256k1", "ECDSA sign", s_ecdsa_sign, 0, 0, {0}, {0}},
+    [S_SCHNORR_SIGN] = {"secp256k1", "Schnorr BIP340 sign (key pair)", s_schnorr_sign, 0, 0, {0}, {0}},
+    [S_ECDSA_VERIFY] = {"secp256k1", "ECDSA verify", s_ecdsa_verify, 0, 0, {0}, {0}},
+    [S_SCHNORR_VERIFY] = {"secp256k1", "Schnorr BIP340 verify", s_schnorr_verify, 0, 0, {0}, {0}},
+    [S_ECDH] = {"secp256k1", "ECDH", s_ecdh, 0, 0, {0}, {0}},
+};
 
-static result measure(const char *lib, const char *name, void (*f)(unsigned))
+static double median(const double *v, int n)
 {
-    double ns[BATCHES], cyc[BATCHES], t0, t1;
-    unsigned iters = SETS, k = 0;
-    result r;
-
-    for (unsigned i = 0; i < SETS; i++) f(i);                       /* warm-up, also of the tables */
-    t0 = now_ns();
-    for (unsigned i = 0; i < SETS; i++) f(i);
-    t1 = now_ns();
-    while ((t1 - t0) / SETS * iters < BATCH_NS) iters += SETS;      /* whole cycles through the inputs */
-    for (int b = 0; b < BATCHES; b++) {
-        uint64_t c0, c1;
-        t0 = now_ns();
-        c0 = __rdtsc();
-        for (unsigned i = 0; i < iters; i++) { f(k); k = k + 1 == SETS ? 0 : k + 1; }
-        c1 = __rdtsc();
-        t1 = now_ns();
-        ns[b] = (t1 - t0) / iters;
-        cyc[b] = (double)(c1 - c0) / iters;
-    }
-    qsort(ns, BATCHES, sizeof ns[0], cmp_double);
-    qsort(cyc, BATCHES, sizeof cyc[0], cmp_double);
-    r.med_ns = ns[BATCHES / 2]; r.min_ns = ns[0]; r.med_cycles = cyc[BATCHES / 2];
-    printf("%-11s %-40s %9.2f %9.2f %10.0f %9.0f\n", lib, name, r.med_ns / 1e3, r.min_ns / 1e3, r.med_cycles, 1e9 / r.med_ns);
-    fflush(stdout);
-    return r;
+    double s[BATCHES];
+    memcpy(s, v, (size_t)n * sizeof s[0]);
+    qsort(s, (size_t)n, sizeof s[0], cmp_double);
+    return s[n / 2];
+}
+static double minimum(const double *v, int n)
+{
+    double m = v[0];
+    for (int i = 1; i < n; i++) if (v[i] < m) m = v[i];
+    return m;
 }
 
-static void ratio(const char *what, result a, result b)
+static void calibrate(op *o)
 {
-    printf("  %-62s %6.2f %6.2f\n", what, a.min_ns / b.min_ns, a.med_ns / b.med_ns);
+    double t0, t1;
+    o->iters = SETS; o->k = 0;
+    for (unsigned i = 0; i < SETS; i++) o->f(i);                     /* warm-up, also of the tables */
+    t0 = now_ns();
+    for (unsigned i = 0; i < SETS; i++) o->f(i);
+    t1 = now_ns();
+    while ((t1 - t0) / SETS * o->iters < BATCH_NS) o->iters += SETS; /* whole cycles through the inputs */
+}
+
+static void batch(op *o, int b)
+{
+    double t0, t1;
+    uint64_t c0, c1;
+    unsigned k = o->k;
+    t0 = now_ns();
+    c0 = __rdtsc();
+    for (unsigned i = 0; i < o->iters; i++) { o->f(k); k = k + 1 == SETS ? 0 : k + 1; }
+    c1 = __rdtsc();
+    t1 = now_ns();
+    o->k = k;
+    o->ns[b] = (t1 - t0) / o->iters;
+    o->cyc[b] = (double)(c1 - c0) / o->iters;
+}
+
+static void report(const op *o)
+{
+    double med = median(o->ns, BATCHES);
+    printf("%-11s %-40s %9.2f %9.2f %10.0f %9.0f\n", o->lib, o->name, med / 1e3, minimum(o->ns, BATCHES) / 1e3,
+           median(o->cyc, BATCHES), 1e9 / med);
+}
+
+/* time of a / time of b: ratio of the minima, median of the per-round ratios */
+static void ratio(const char *what, int a, int b)
+{
+    double r[BATCHES];
+    for (int i = 0; i < BATCHES; i++) r[i] = ops[a].ns[i] / ops[b].ns[i];
+    printf("  %-62s %6.2f %6.2f\n", what, minimum(ops[a].ns, BATCHES) / minimum(ops[b].ns, BATCHES), median(r, BATCHES));
 }
 
 int main(void)
 {
-    result qk, qs, qv, qm, pk, pes, pev, pss, psv, pdh, wk, ws, wv, wdh, sk, ses, sev, sss, ssv, sdh;
     char model[128] = "unknown";
     FILE *f = fopen("/proc/cpuinfo", "r");
     if (f) {
@@ -271,51 +420,55 @@ int main(void)
     }
     setup();
     printf("cpu      : %s\n", model);
-    printf("compiler : %s, flags %s (all four libraries)\n", __VERSION__, BENCH_FLAGS);
-    printf("libraries: QtEd and P-521 of this project, wolfSSL %s (SP x86-64 assembly), libsecp256k1\n", LIBWOLFSSL_VERSION_STRING);
-    printf("messages : %d bytes (QtEd, Schnorr), 64-byte digests (P-521 ECDSA), 32-byte digests (secp256k1 ECDSA)\n", MSG_BYTES);
-    printf("timing   : median and minimum over %d batches of at least %.0f ms\n\n", BATCHES, BATCH_NS / 1e6);
+    printf("compiler : %s, flags %s (all libraries)\n", __VERSION__, BENCH_FLAGS);
+    printf("libraries: QtEd, P-521 and Ed448 of this project, wolfSSL %s (P-521 with the SP x86-64 assembly, Ed448),\n"
+           "           libdecaf (libgoldilocks, portable 64-bit field), libsecp256k1\n", LIBWOLFSSL_VERSION_STRING);
+    printf("messages : %d bytes (QtEd, Schnorr, Ed448), 64-byte digests (P-521 ECDSA), 32-byte digests (secp256k1 ECDSA)\n", MSG_BYTES);
+    printf("timing   : median and minimum over %d interleaved rounds, one batch of at least %.0f ms per operation and round\n\n", BATCHES, BATCH_NS / 1e6);
     printf("%-11s %-40s %9s %9s %10s %9s\n", "library", "operation", "med us", "min us", "med cycles", "op/s");
 
-    qk = measure("QtEd", "keygen (seed -> public key)", q_keygen);
-    qs = measure("QtEd", "sign (key pair)", q_sign_kp);
-    qv = measure("QtEd", "verify", q_verify);
-    qm = measure("QtEd", "variable-base mult (validates point)", q_mul);
-    pk = measure("P-521", "keygen (secret -> public key)", p_keygen);
-    pes = measure("P-521", "ECDSA sign", p_ecdsa_sign);
-    pev = measure("P-521", "ECDSA verify", p_ecdsa_verify);
-    pss = measure("P-521", "Schnorr sign (key pair), as QtEd", p_schnorr_sign);
-    psv = measure("P-521", "Schnorr verify, as QtEd", p_schnorr_verify);
-    pdh = measure("P-521", "ECDH (validates point)", p_ecdh);
-    wk = measure("wolfSSL", "P-521 keygen (secret -> public key)", w_keygen_op);
-    ws = measure("wolfSSL", "P-521 ECDSA sign (key pair)", w_sign_op);
-    wv = measure("wolfSSL", "P-521 ECDSA verify", w_verify_op);
-    wdh = measure("wolfSSL", "P-521 ECDH", w_ecdh_op);
-    sk = measure("secp256k1", "keygen (secret -> public key)", s_keygen);
-    ses = measure("secp256k1", "ECDSA sign", s_ecdsa_sign);
-    sss = measure("secp256k1", "Schnorr BIP340 sign (key pair)", s_schnorr_sign);
-    sev = measure("secp256k1", "ECDSA verify", s_ecdsa_verify);
-    ssv = measure("secp256k1", "Schnorr BIP340 verify", s_schnorr_verify);
-    sdh = measure("secp256k1", "ECDH", s_ecdh);
+    for (int i = 0; i < NOPS; i++) calibrate(&ops[i]);
+    for (int b = 0; b < BATCHES; b++)
+        for (int i = 0; i < NOPS; i++) batch(&ops[i], b);
+    for (int i = 0; i < NOPS; i++) report(&ops[i]);
 
-    printf("\nTime ratios %58s %6s\n", "minimum", "median");
+    printf("\nTime ratios: ratio of the minima, median of the per-round ratios %6s %6s\n", "min", "median");
     printf("P-521 of this project against wolfSSL (wolfSSL / this project)\n");
-    ratio("keygen", wk, pk);
-    ratio("ECDSA sign", ws, pes);
-    ratio("ECDSA verify", wv, pev);
-    ratio("ECDH", wdh, pdh);
+    ratio("keygen", W_KEYGEN, P_KEYGEN);
+    ratio("ECDSA sign", W_SIGN, P_ECDSA_SIGN);
+    ratio("ECDSA verify", W_VERIFY, P_ECDSA_VERIFY);
+    ratio("ECDH", W_ECDH, P_ECDH);
     printf("QtEd against P-521 of this project (P-521 / QtEd), same Schnorr construction\n");
-    ratio("keygen", pk, qk);
-    ratio("sign", pss, qs);
-    ratio("verify", psv, qv);
-    ratio("variable-base mult / ECDH", pdh, qm);
+    ratio("keygen", P_KEYGEN, Q_KEYGEN);
+    ratio("sign", P_SCHNORR_SIGN, Q_SIGN);
+    ratio("verify", P_SCHNORR_VERIFY, Q_VERIFY);
+    ratio("variable-base mult / ECDH", P_ECDH, Q_MUL);
+    printf("Ed448 of this project against libdecaf and wolfSSL (library / this project)\n");
+    ratio("libdecaf keygen", D_KEYGEN, E_KEYGEN);
+    ratio("libdecaf sign", D_SIGN, E_SIGN);
+    ratio("libdecaf verify", D_VERIFY, E_VERIFY);
+    ratio("libdecaf X448", D_X448, E_X448);
+    ratio("wolfSSL keygen", WE_KEYGEN, E_KEYGEN);
+    ratio("wolfSSL sign", WE_SIGN, E_SIGN);
+    ratio("wolfSSL verify", WE_VERIFY, E_VERIFY);
+    ratio("wolfSSL X448", WE_X448, E_X448);
+    printf("QtEd against Ed448 of this project (Ed448 / QtEd)\n");
+    ratio("keygen", E_KEYGEN, Q_KEYGEN);
+    ratio("sign", E_SIGN, Q_SIGN);
+    ratio("verify", E_VERIFY, Q_VERIFY);
+    ratio("X448 / variable-base mult", E_X448, Q_MUL);
     printf("QtEd against secp256k1 (QtEd / secp256k1)\n");
-    ratio("keygen", qk, sk);
-    ratio("sign / Schnorr sign", qs, sss);
-    ratio("sign / ECDSA sign", qs, ses);
-    ratio("verify / Schnorr verify", qv, ssv);
-    ratio("verify / ECDSA verify", qv, sev);
-    ratio("variable-base mult / ECDH", qm, sdh);
+    ratio("keygen", Q_KEYGEN, S_KEYGEN);
+    ratio("sign / Schnorr sign", Q_SIGN, S_SCHNORR_SIGN);
+    ratio("sign / ECDSA sign", Q_SIGN, S_ECDSA_SIGN);
+    ratio("verify / Schnorr verify", Q_VERIFY, S_SCHNORR_VERIFY);
+    ratio("verify / ECDSA verify", Q_VERIFY, S_ECDSA_VERIFY);
+    ratio("variable-base mult / ECDH", Q_MUL, S_ECDH);
+    printf("Ed448 of this project against secp256k1 (Ed448 / secp256k1)\n");
+    ratio("keygen", E_KEYGEN, S_KEYGEN);
+    ratio("sign / Schnorr sign", E_SIGN, S_SCHNORR_SIGN);
+    ratio("verify / Schnorr verify", E_VERIFY, S_SCHNORR_VERIFY);
+    ratio("X448 / ECDH", E_X448, S_ECDH);
     if (!ok) { printf("\nERROR: an operation failed\n"); return 1; }
     return 0;
 }

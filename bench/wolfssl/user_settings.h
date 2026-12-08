@@ -1,6 +1,7 @@
 /* wolfSSL configuration for "make compare": wolfCrypt only, ECC on P-521 with the single-precision
  * x86-64 assembly (the options that "./configure --enable-sp=yes,p521,asm --enable-sp-asm
- * --enable-intelasm" sets), SHA-512 and the hash DRBG.  Built without autotools from the sources. */
+ * --enable-intelasm" sets), Ed448 and X448 ("--enable-ed448 --enable-curve448"), SHA-512, SHA-3 and the
+ * hash DRBG.  Built without autotools from the sources. */
 #ifndef QTED_WOLFSSL_USER_SETTINGS_H
 #define QTED_WOLFSSL_USER_SETTINGS_H
 
@@ -25,6 +26,12 @@
 
 #define WOLFSSL_SHA512
 #define HAVE_HASHDRBG
+
+/* Ed448 and X448 (wolfCrypt's ge_448.c, fe_448.c with 128-bit arithmetic, curve448.c), SHAKE256 */
+#define HAVE_ED448
+#define HAVE_CURVE448
+#define WOLFSSL_SHA3
+#define WOLFSSL_SHAKE256
 
 #define NO_RSA
 #define NO_DH

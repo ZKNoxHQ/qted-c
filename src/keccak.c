@@ -168,6 +168,17 @@ void keccak256_final(keccak256_ctx *c, uint8_t out[32])
     memset(c, 0, sizeof *c);
 }
 
+/* SHAKE256 (FIPS 202): same rate as Keccak-256, padding 0x1f; one squeezed block, outlen <= 136 */
+void shake256_final(shake256_ctx *c, uint8_t *out, size_t outlen)
+{
+    memset(c->buf + c->len, 0, 136 - c->len);
+    c->buf[c->len] ^= 0x1f;
+    c->buf[135] ^= 0x80;
+    absorb_block(c, c->buf);
+    for (size_t i = 0; i < outlen; i++) out[i] = (uint8_t)(c->s[i >> 3] >> (8 * (i & 7)));
+    memset(c, 0, sizeof *c);
+}
+
 /* ------------------------------------------------------------------ several tagged hashes
  * out[32 i] = keccak256((tag + i) || d1 || d2 || d3) for i < count <= 4: the form of every hash of the
  * signature scheme.  The messages have the same length, so the four sponges advance together. */

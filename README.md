@@ -14,8 +14,9 @@ The repository contains:
 - `src/`: the library (field, group, scalars, Keccak, signature scheme).
 - `test/`: known-answer and algebraic tests, constant-time check with valgrind.
 - `tools/`: a command-line front end.
-- `p521/`: NIST P-521 written with the same techniques, used as the baseline of the benchmark.
-- `bench/`: the benchmark against P-521, wolfSSL and libsecp256k1.
+- `p521/`: NIST P-521 written with the same techniques, used as a baseline of the benchmark.
+- `ed448/`: Ed448 and X448 taken from libdecaf and optimized with the same techniques, the other baseline.
+- `bench/`: the benchmark against P-521, Ed448, wolfSSL, libdecaf and libsecp256k1.
 
 The Python reference that derives the constants and the Solidity verifiers of the same signatures are in
 the main QtEd repository.
@@ -144,11 +145,11 @@ cmake for `make compare`.
 
 ```
 make                 # library tests and command-line tool, in build/
-make test            # QtEd tests (1175 checks) and P-521 tests (52 checks)
+make test            # QtEd tests (1175 checks), P-521 tests (52 checks), Ed448 tests (26 checks)
 make test-variants   # same tests with the SSE2 and portable lookups, scalar Keccak, -march=native, ASan + UBSan
 make ct              # constant-time check of key generation, signatures and variable-base multiplications
 make bench           # timings of the command-line tool
-make compare         # benchmark against P-521, wolfSSL and libsecp256k1; BENCH_CORE=n selects the core
+make compare         # benchmark against P-521, Ed448, wolfSSL, libdecaf, libsecp256k1; BENCH_CORE=n selects the core
 ```
 
 The QtEd tests include phihat(phi(P)) = [2]P and phihat(phi(P + R)) = [2]P + [2]R on random points, and
@@ -185,53 +186,67 @@ The design choices and the options left out, with their measured or estimated ef
 
 ## Performance
 
-`make compare` builds four libraries with the same compiler and the same flags, links them in one
-program and times them with the same loop on one pinned core:
+`make compare` builds six libraries with the same compiler and the same flags, links them in one program
+and times them with the same loop on one pinned core:
 
 - QtEd, this repository;
 - P-521, this repository: NIST P-521 written with the same techniques and tables of the same size, so
   that the comparison measures the curves and not the implementation effort;
-- wolfSSL 5.9.4, the fastest P-521 library measured (single-precision x86-64 assembly), built from its
-  sources with `bench/wolfssl/user_settings.h`;
+- Ed448, this repository: the Ed448 and X448 of libdecaf, optimized with the same techniques (below);
+- wolfSSL 5.9.4: P-521 with its single-precision x86-64 assembly, the fastest P-521 library measured,
+  and its Ed448 and X448, built from its sources with `bench/wolfssl/user_settings.h`;
+- libdecaf as maintained by libgoldilocks (commit d07cb5b), the fastest Ed448 library measured, with its
+  portable 64-bit field;
 - libsecp256k1 v0.8.0, Release build with its x86-64 assembly and default tables.
 
-Every operation goes from bytes to bytes. Each figure is the median over 41 batches, best of five runs.
-Intel Xeon 2.10 GHz virtual machine, 2 vCPU, gcc 13.3, -O2:
+Every operation goes from bytes to bytes. The operations are timed in 41 interleaved rounds, one batch of
+every operation per round, so that the changes of speed of a shared machine affect them alike. Each
+figure is the median over the rounds, best of three runs; each ratio is the median of the per-round
+ratios. Intel Xeon 2.10 GHz virtual machine, 2 vCPU, gcc 13.3, -O2:
 
-| | QtEd | P-521, this repository | P-521, wolfSSL | secp256k1 |
-|---|---|---|---|---|
-| security (classical) | 254 bits | 260 bits | 260 bits | 128 bits |
-| keygen | 36.3 us | 44.1 us | 70.1 us | 13.7 us |
-| Schnorr sign, key pair | 41.2 us | 49.1 us | | 15.5 us (BIP340) |
-| ECDSA sign | | 51.8 us | 151.0 us | 22.0 us |
-| Schnorr verify | 112.4 us | 207.7 us | | 35.3 us (BIP340) |
-| ECDSA verify | | 204.6 us | 310.8 us | 31.0 us |
-| variable-base mult, constant time / ECDH | 109.5 us | 199.0 us | 275.4 us | 33.1 us |
-| tables (fixed base, verification) | 102 KiB, 240 KiB | 99 KiB, 144 KiB | 702 KiB (fixed base) | 86 KiB, 1 MiB |
+| | QtEd | P-521, this repository | P-521, wolfSSL | Ed448, this repository | Ed448, libdecaf | secp256k1 |
+|---|---|---|---|---|---|---|
+| security (classical) | 254 bits | 260 bits | 260 bits | 223 bits | 223 bits | 128 bits |
+| keygen | 38.7 us | 45.7 us | 72.1 us | 29.1 us | 46.9 us | 15.2 us |
+| Schnorr or EdDSA sign, key pair | 40.8 us | 49.1 us | | 31.2 us | 50.3 us | 15.9 us (BIP340) |
+| ECDSA sign | | 53.4 us | 152.3 us | | | 22.1 us |
+| Schnorr or EdDSA verify | 111.7 us | 199.5 us | | 129.5 us | 151.0 us | 36.2 us (BIP340) |
+| ECDSA verify | | 208.1 us | 311.1 us | | | 31.1 us |
+| variable-base mult, constant time: ECDH, X448 | 109.5 us | 199.3 us | 277.8 us | 120.7 us | 150.6 us | 32.5 us |
+| tables (fixed base, verification) | 102 KiB, 240 KiB | 99 KiB, 144 KiB | 702 KiB (fixed base) | 90 KiB, 168 KiB | 15 KiB, 6 KiB | 86 KiB, 1 MiB |
 
-With -O2 -march=native the QtEd and P-521 figures move by less than 8%; wolfSSL signs in 118.3 us and
-libsecp256k1 gains 2% to 8% on key generation and signature.
+With -O2 -march=native the QtEd, P-521 and Ed448 figures move by less than 4%; wolfSSL signs with P-521
+in 124.9 us; libsecp256k1 and libdecaf gain 7% to 8% on key generation and signature.
 
-Ratios of the medians:
+Ratios:
 
 | | ratio |
 |---|---|
-| P-521 / QtEd, same Schnorr construction | keygen 1.22, sign 1.19, verify 1.85, variable-base mult 1.82 |
-| wolfSSL / P-521 of this repository | keygen 1.59, ECDSA sign 2.91, ECDSA verify 1.52, ECDH 1.38 |
-| QtEd / secp256k1 | keygen 2.64, sign 2.65 (Schnorr), verify 3.19 (Schnorr), variable-base mult 3.31 |
-| P-521 / secp256k1 | keygen 3.21, sign 3.17 (Schnorr), verify 5.89 (Schnorr), ECDH 6.01 |
+| P-521 / QtEd, same Schnorr construction | keygen 1.19, sign 1.21, verify 1.78, variable-base mult 1.83 |
+| Ed448 / QtEd | keygen 0.76, sign 0.77, verify 1.16, X448 / variable-base mult 1.11 |
+| wolfSSL / P-521 of this repository | keygen 1.57, ECDSA sign 2.85, ECDSA verify 1.51, ECDH 1.38 |
+| libdecaf / Ed448 of this repository | keygen 1.61, sign 1.60, verify 1.17, X448 1.24 |
+| QtEd / secp256k1 | keygen 2.54, sign 2.54 (Schnorr), verify 3.10 (Schnorr), variable-base mult 3.39 |
+| Ed448 / secp256k1 | keygen 1.93, sign 1.95 (Schnorr), verify 3.62 (Schnorr), X448 / ECDH 3.74 |
+| P-521 / secp256k1 | keygen 3.01, sign 3.08 (Schnorr), verify 5.51 (Schnorr), ECDH 6.14 |
 
 Reading:
 
-- Fixed-base work is 1.2 times faster on QtEd at equal techniques. Both combs make 85 to 88 mixed
-  additions; one costs about 620 cycles on E' (seven F_p2 products of 75 limb products) and 740 on P-521
-  (eleven F_p products of 45). On E, before v0.5.0, it cost 700 and the two curves were level.
-- Everything with a variable base is 1.8 times faster on QtEd: the 4-dimensional decomposition replaces
-  the 520 doublings of P-521, about 65% of its verification, by 130.
-- QtEd is 2.6 to 3.3 times slower than libsecp256k1, which runs at half the security level.
+- Fixed-base work is cheapest on Ed448, 1.3 times faster than QtEd and 1.6 times faster than P-521: its
+  field has 448 bits against 510 for F_p2, and a mixed addition costs about 390 cycles (seven products of
+  48 limb products) against 620 on QtEd (seven F_p2 products of 75 limb products) and 740 on P-521.
+- Verification and the variable-base multiplications favour QtEd: the 4-dimensional decomposition
+  leaves 130 doublings where Ed448 makes 446 and P-521 520. QtEd verifies 1.16 times faster than Ed448
+  and 1.78 times faster than P-521; its constant-time multiplication is 1.11 times faster than X448.
+- Ed448 runs at 223 bits of security, QtEd at 254: at a comparable level, the curve with the
+  endomorphisms wins where most of the work is doubling.
+- QtEd is 2.5 to 3.4 times slower than libsecp256k1, which runs at half the security level.
+- The P-521 of this repository is 1.4 to 2.9 times faster than wolfSSL, its Ed448 1.2 to 1.6 times
+  faster than libdecaf (ADR-031).
 
-The machine is a shared virtual machine: individual runs vary by up to 5%. Run `make compare` on the
-target machine for its own figures.
+The machine is a shared virtual machine whose speed changes during a run: the minima are up to 25% below
+the medians, but the ratios move by a few percent at most from one run to the next. Run `make compare`
+on the target machine for its own figures.
 
 ### The fastest P-521 library
 
@@ -256,16 +271,59 @@ signatures and shared secrets produced by OpenSSL; `make compare` also checks at
 with wolfSSL on keys and shared secrets and that each verifies the ECDSA signatures of the other. ECDSA
 nonces are derived with Keccak, so the signatures verify everywhere but are not those of RFC 6979.
 
+### The fastest Ed448 library
+
+| library | keygen | sign | verify | X448 |
+|---|---|---|---|---|
+| libdecaf, portable 64-bit field (`make compare`) | 46.9 us | 50.3 us | 151.0 us | 150.6 us |
+| wolfSSL 5.9.4 (`make compare`) | 49.3 us | 51.1 us | 162.8 us | 125.7 us |
+| OpenSSL 3.0.13 (`openssl speed`, best of three) | | 167 us | 180 us | 181 us |
+
+libdecaf is the fastest on signatures, wolfSSL on X448. With its own x86-64 field code, which issues each
+product as a volatile asm block, libdecaf is 2% to 6% slower on signatures and 23% slower on X448 than
+with its portable code, which `make compare` therefore uses. OpenSSL derives its Ed448 from libdecaf; the
+distribution build measured here signs 3.3 times and verifies 1.2 times slower (not analysed further).
+
+### The Ed448 baseline
+
+`ed448/` starts from libdecaf (M. Hamburg, MIT licence, `ed448/LICENSE-libdecaf.txt`) and keeps its field
+representation (eight limbs of 56 bits, the Karatsuba identity on the halves of p = phi^2 - phi - 1,
+phi = 2^224), its EdDSA logic and its internal model: the scalar multiplications run on the twisted curve
+E' : -x^2 + y^2 = 1 + (d - 1) x^2 y^2, 4-isogenous to Ed448, where an addition costs one multiplication
+less. It is the idea of the QtEd internal model above, with the isogenies theta and theta' of Hamburg,
+theta' o theta = [4], and tables of multiples of B' = theta([1/4 mod l] B). The changes:
+
+| | libdecaf | this repository |
+|---|---|---|
+| field multiplication, squaring | 56 and 44 cycles; 68 and 63 with its x86-64 code | 48 and 39 cycles: three 4x4 products on independent 128-bit columns, two parallel carry chains |
+| inversion (point encoding) | inverse square root, about 20k cycles | divsteps, 9.9k cycles |
+| [k]B | comb 5 x 5 x 18: 90 additions, 17 doublings, 15 KiB | signed comb 15 x 6 x 5: 75 additions, 4 doublings, 90 KiB, AVX2 constant-time lookups |
+| verification | wNAF on a table of 32 multiples of B (6 KiB), R decoded with a square root | wNAF window 12 on 1024 multiples of B (168 KiB); R compared on E' through its y-coordinate, one inversion and no square root |
+| X448 | Montgomery ladder | the same ladder on this field, divsteps inversion |
+
+The verification checks [4][S]B = [4]R + [4][k]A and refuses A or R with x = 0 (the identity and the
+point of order 2), as libdecaf and OpenSSL do; on signatures built around torsion points the three give
+the same decisions. Pure Ed448 with an optional context; Ed448ph is not implemented.
+
+Its tests use the RFC 8032 vectors (one with a context), keys and signatures of OpenSSL 4.0.2, the RFC
+7748 vectors (1 and 1000 iterations), X448 shared secrets of OpenSSL, and the known answers and torsion
+cases of the Python reference (`ref/ed448.py` in the main repository). At start-up, `make compare`
+checks that the three Ed448 implementations produce the same keys, signatures and shared secrets and
+verify each other's signatures.
+
 ## Generated files
 
-`src/qted_constants.h`, `test/qted_kat.h`, `p521/p521_constants.h` and `test/p521_kat.h` are generated by
-the Python reference of the main QtEd repository (`ref/gen_sources.py`, `ref/p521.py`) and are kept here
-as sources. Do not edit them by hand. `src/qted_constants.h` holds the constants of E and E', and the
+`src/qted_constants.h`, `test/qted_kat.h`, `p521/p521_constants.h`, `test/p521_kat.h`,
+`ed448/ed448_constants.h` and `test/ed448_kat.h` are generated by the Python reference of the main QtEd
+repository (`ref/gen_sources.py`, `ref/p521.py`, `ref/ed448.py`) and are kept here as sources. Do not
+edit them by hand. `src/qted_constants.h` holds the constants of E and E', and the
 tables of E'; the generator checks that phihat sends each G'_j to G_j.
 
 ## Status
 
 - 254-bit security against classical attacks only.
+- The P-521 and Ed448 code is there for the comparison. It has the same tests and constant-time checks
+  as the QtEd code; the ECDSA nonces of P-521 come from Keccak, not from RFC 6979.
 - Constant time on secrets as far as valgrind can tell, in the tested builds. No blinding, no
   countermeasure against faults.
 - 64-bit targets only; the AVX2 paths need gcc or clang on x86-64, the portable code is used elsewhere.
@@ -277,3 +335,8 @@ O. Bernard, R. Dubois, S. Masson, "Efficient four-dimensional GLV curve with hig
 Cryptology ePrint Archive, report 2018/305.
 
 H. Hisil, K. K.-H. Wong, G. Carter, E. Dawson, "Twisted Edwards curves revisited", Asiacrypt 2008.
+
+M. Hamburg, "Ed448-Goldilocks, a new elliptic curve", IACR ePrint 2015/625; "Decaf: eliminating cofactors
+through point compression", Crypto 2015.
+
+RFC 8032 (EdDSA), RFC 7748 (X25519 and X448).

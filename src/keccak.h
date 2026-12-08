@@ -10,6 +10,12 @@ void keccak256_init(keccak256_ctx *c);
 void keccak256_update(keccak256_ctx *c, const uint8_t *in, size_t n);
 void keccak256_final(keccak256_ctx *c, uint8_t out[32]);
 
+/* SHAKE256 with a single output block (outlen <= 136 bytes), for Ed448 */
+typedef keccak256_ctx shake256_ctx;
+#define shake256_init keccak256_init
+#define shake256_update keccak256_update
+void shake256_final(shake256_ctx *c, uint8_t *out, size_t outlen);
+
 /* out[32 i] = keccak256((tag + i) || d1 || d2 || d3) for i < count; the hashes are computed four at a
  * time with AVX2 when the processor has it (count from 2 to 4).  The _ref variant computes them one
  * after the other and is the reference of the tests. */

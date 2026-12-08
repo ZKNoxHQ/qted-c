@@ -372,6 +372,64 @@ test covers the key A + (0, -1). R stays on E and is compared exactly: mapping R
 E' would also accept R + T0, T0 the point of order 2 in the kernel of phi, a second encoding of the same
 signature.
 
+## ADR-031: Ed448 baseline taken from libdecaf (v0.6.0)
+
+The request: take the fastest Ed448 implementation, optimize it as the QtEd and P-521 code, add it to the
+comparison.
+
+Candidates, measured with the same harness (gcc 13.3, -O2): libdecaf (M. Hamburg, as maintained by
+libgoldilocks, MIT licence) with its x86-64 field and with its portable 64-bit field; wolfSSL 5.9.4
+(`fe_448.c` with 128-bit arithmetic, `ge_448.c`); OpenSSL 3.0.13 (distribution build, `openssl speed`).
+libdecaf with its portable field is the fastest on signatures, wolfSSL on X448 (README). libdecaf is
+taken; unlike P-521 (ADR-024), the code starts from the library.
+
+Decision: `ed448/` keeps the field representation of libdecaf (eight 56-bit limbs, Karatsuba on the
+halves of p = phi^2 - phi - 1), its internal model (the 4-isogenous twisted curve E' with a = -1, the
+idea of ADR-030), its EdDSA logic and its verification semantics, and replaces the rest:
+
+- Field multiplication: libdecaf issues each 64x64 product as a `volatile` asm block (x86-64 code) or
+  carries from one column to the next while it accumulates (portable code). Here the three 4x4 products
+  are 21 independent 128-bit columns, combined as c_k = L_k + H_k + M_(k+4) - L_(k+4) and
+  c_(k+4) = M_k - L_k + H_(k+4) + M_(k+4), then carried in two parallel chains. Inputs below 2^60, so
+  that sums and 4p-biased differences of products need no carry. Cycles, mul / sqr: 48 / 39 here,
+  56 / 44 libdecaf portable, 68 / 63 libdecaf x86-64, 54 / 41 wolfSSL.
+- Inversion for the encodings: divsteps of the P-521 code with eight limbs, 21 batches: 9.9k cycles
+  against 19k for an exponentiation.
+- [k]B: signed comb of ADR-016 on E'. Cycles of [k]B for blocks x teeth x spacing: 15x6x5 (90 KiB) 43k,
+  18x5x5 (54 KiB) 49k, 19x6x4 (114 KiB) 43k to 46k, 25x6x3 (150 KiB) 40k to 45k, 13x7x5 (156 KiB) 46k to
+  49k. 15x6x5 is kept, the size of the other combs of the comparison. Clearing the looked-up entry after
+  each addition cost 10k cycles: the buffer is cleared once at the end.
+- Verification: wNAF window 12 for B' (1024 entries, 168 KiB) and 5 for theta(A). R is not decoded: the
+  y-coordinate of theta(R) is a rational function of y_R, so theta(W) is compared to it first, then the
+  x of R is recovered from x_W with one inversion and its parity checked, about 10k cycles against 20k
+  for a decoding (R with y = 0, of order 4, takes the full decoding). The wNAF recoding works by bit
+  position as in libsecp256k1: 0.24k cycles, against 11k for a first version that shifted the scalar.
+- X448: the ladder of RFC 7748 on this field, divsteps inversion at the end.
+
+Semantics. The verification computes theta([S]B - [k]A) as [4S]B' - [k]theta(A) on E' and compares it
+to theta(R): theta kills the rational 4-torsion, so this is [4][S]B = [4]R + [4][k]A, the check of
+libdecaf and of RFC 8032 (5.2.7). A and R with x = 0 (the identity and the point of order 2) are refused:
+libdecaf and OpenSSL 4.0.2 both refused the identity as key when the torsion vectors of the tests were
+run against them. On the 22 vectors built around torsion points the three implementations give the same
+decisions.
+
+Measured, `make compare` (median of the per-round ratios, ADR-032): libdecaf / this code keygen 1.61,
+sign 1.60, verify 1.17, X448 1.24; wolfSSL / this code 1.70, 1.64, 1.26, 1.04. Cycles of this code: key
+generation 61k ([k]B 44k, encoding 11k, SHAKE256 and scalars), verification 247k (double multiplication
+220k, decoding of A 20k, check of R 10k). libdecaf's signature takes the secret and public keys and
+expands the secret key again (one SHAKE256, about 2% of its time); its API has no expanded key pair.
+
+## ADR-032: interleaved rounds in `make compare` (v0.6.0)
+
+In five runs of `make compare` before this change, the QtEd verification median ranged from 89 to 198
+us: the shared machine changes speed during a run, and the 41 batches of one operation, timed one after
+the other, fell into one phase or another. Ratios between operations measured seconds apart were
+meaningless.
+
+Decision: round b times one batch of every operation in turn; the figure of an operation is the median
+over the 41 rounds, and a ratio is the median of the per-round ratios (the ratio of the minima is printed
+next to it). Over three runs the ratios agree within a few percent and the medians within about 3%.
+
 ## Options left out
 
 C code (v0.3.0), with the costs measured in ADR-015 to ADR-020:
@@ -404,3 +462,13 @@ Internal model (v0.5.0), see ADR-030:
 | endomorphisms of E' acting as lambda and mu, so that the point goes through phi once | three phi less, about 3.3k cycles, -1.5% on verify and [k]P | formulas on E' (degree 2 and 11) to find, if E' has them; not worked out |
 | keys and signatures encoded on E' | no phi or phihat, 0.7k to 5.2k cycles per operation | a different scheme: new known answers, new contracts |
 | contracts on E' | one F_p2 product out of eight or nine per addition | new table format and checker, tables of registered keys rebuilt; gas not measured |
+
+Ed448 (v0.6.0), see ADR-031:
+
+| option | expected effect | cost |
+|---|---|---|
+| half-length verification (Pornin 2020), as for P-521 above | about -30% on the verification (223 doublings instead of 446) | a 2-dimensional lattice reduction per verification |
+| variable-time inversion for the check of R (public data) | about -2% on the verification | a second inversion routine |
+| comb 25x6x3 | about -3% on keygen and signature (2k cycles on [k]B) | 150 KiB of table |
+| field multiplication in assembly (mulx, adcx, adox), or a 4-way AVX2 ladder (Nath and Sarkar) | not measured; X448 is the operation that would gain most | assembly, a second field implementation |
+| Ed448ph (prehashed variant of RFC 8032) | API completeness | SHAKE256 of the message before signing |
