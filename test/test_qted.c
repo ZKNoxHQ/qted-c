@@ -223,6 +223,56 @@ static void test_kat(void)
 }
 
 /* variable-base multiplication: [k]P against double-and-add, and the Diffie-Hellman identity */
+/* internal model E': phihat o phi = [2] on random points of E, and phi is a homomorphism */
+static void test_isogeny(void)
+{
+    uint64_t k[SC_LIMBS];
+    ed_pt P, R, P2, S, T2, U, V;
+    ed_cached c;
+    int bad = 0;
+    printf("internal model E' (2-isogenous, a = -1)\n");
+    for (int i = 0; i < 16; i++) {
+        rand_scalar(k); ed_base_mul(&P, k);
+        rand_scalar(k); ed_base_mul(&R, k);
+        ed_dbl(&P2, &P);
+        ed_phi(&S, &P); ed_phihat(&T2, &S);
+        bad += !pt_equal(&T2, &P2);                          /* phihat(phi(P)) = 2P */
+        ed_to_cached(&c, &R); ed_add(&U, &P, &c);
+        ed_phi(&U, &U); ed_phihat(&U, &U);                   /* phihat(phi(P + R)) = 2P + 2R */
+        ed_dbl(&V, &R); ed_to_cached(&c, &V); ed_add(&V, &P2, &c);
+        bad += !pt_equal(&U, &V);
+    }
+    CHECK(bad == 0, "phihat(phi(P)) = 2P and phi(P + R) maps to 2P + 2R");
+    {
+        ed_pt O, Oi;
+        ed_identity(&O); ed_phi(&Oi, &O);
+        CHECK(fp2_iszero(&Oi.X) && fp2_eq(&Oi.Y, &Oi.Z), "phi(O) = O");
+    }
+    {   /* [s]G - [h]A through E', h of 512 bits with both parities; then the key A + (0, -1) */
+        uint64_t s[SC_LIMBS], h[SC_LIMBS];
+        uint8_t hb[64];
+        ed_pt A, W, Z;
+        fp2 ax, ay;
+        int bad_dm = 0, bad_t = 0;
+        for (int i = 0; i < 8; i++) {
+            rand_scalar(k); ed_base_mul(&A, k); ed_to_affine(&ax, &ay, &A);
+            rand_scalar(s);
+            rng_bytes(hb, 64); sc_frombytes(h, hb);
+            h[0] = (h[0] & ~(uint64_t)1) | (uint64_t)(i & 1);
+            naive_mul(&W, h, &A);
+            fp2_neg(&W.X, &W.X); fp2_neg(&W.T, &W.T);
+            ed_base_mul(&Z, s); ed_to_cached(&c, &W); ed_add(&W, &Z, &c);    /* W = [s]G - [h]A */
+            ed_double_mul_vartime(&Z, s, h, &ax, &ay);
+            bad_dm += !pt_equal(&Z, &W);
+            fp2_neg(&ax, &ax); fp2_neg(&ay, &ay);                               /* A + (0, -1) */
+            ed_double_mul_vartime(&Z, s, h, &ax, &ay);
+            bad_t += !pt_equal(&Z, &W);
+        }
+        CHECK(bad_dm == 0, "[s]G - [h]A = double-and-add, 512-bit h");
+        CHECK(bad_t == 0, "key A + T, T of order 2: the double multiplication gives [s]G - [h]A");
+    }
+}
+
 static void test_point_mul(void)
 {
     uint8_t sa[32], sb[32], pa[128], pb[128], ka[64], kb[64], s1[128], s2[128];
@@ -346,6 +396,7 @@ int main(void)
     test_scalars();
     test_group();
     test_kat();
+    test_isogeny();
     test_rejections();
     test_tables();
     test_point_mul();

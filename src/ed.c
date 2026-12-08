@@ -87,6 +87,98 @@ void ed_dbl(ed_pt *r, const ed_pt *p) { dbl_core(r, p, 1); }
 void ed_madd(ed_pt *r, const ed_pt *p, const ed_pre *q) { add_core(r, p, &q->x, &q->y, NULL, &q->dt, 1, 0); }
 void ed_add(ed_pt *r, const ed_pt *p, const ed_cached *q) { add_core(r, p, &q->X, &q->Y, &q->Z, &q->dT, 1, 0); }
 
+/* ------------------------------------------------------------------ group law on E' (a = -1), see ed.h
+ * The scalar multiplications run here.  Same bounds conventions as above. */
+
+/* dbl-2008-hwcd with a = -1: 4S + 4M, 4S + 3M without T */
+ED_INLINE void e2_dbl_core(ed_pt *r, const ed_pt *p, int need_t)
+{
+    static const fp2 zero = {{{0}}, {{0}}};
+    fp2 A, B, C, E, F, G, H, t;
+    fp2_sqr(&A, &p->X);
+    fp2_sqr(&B, &p->Y);
+    fp2_sqr(&C, &p->Z);
+    fp2_add_nc(&t, &p->X, &p->Y);          /* < 2^52 + 2^23 */
+    fp2_sqr(&E, &t);
+    fp2_add_nc(&t, &A, &B);                /* A + B                   < 2^52 + 2^23 */
+    fp2_sub_nc(&E, &E, &t);                /* E = 2XY                 < 2^51 + 2^22 + 2^53 */
+    fp2_sub_nc(&G, &B, &A);                /* G = B - A               < 2^51 + 2^22 + 2^53 */
+    fp2_add_nc(&C, &C, &C);                /* C = 2Z^2                < 2^52 + 2^23 */
+    fp2_sub_nc(&F, &G, &C);                /* F = G - C               < 2^51 + 2^22 + 2^54 */
+    fp2_sub_nc(&H, &zero, &t);             /* H = -A - B              < 2^53 */
+    fp2_mul(&r->X, &E, &F);
+    fp2_mul(&r->Y, &G, &H);
+    fp2_mul(&r->Z, &F, &G);
+    if (need_t) fp2_mul(&r->T, &E, &H);
+}
+
+/* add-2008-hwcd-3 (a = -1), complete.  r = p + q or p - q, with q = (y2 + x2, y2 - x2, z2, 2 D t2);
+ * z2 = NULL for an affine q.  7M (6M without T) for an affine q, 8M (7M) otherwise. */
+ED_INLINE void e2_add_core(ed_pt *r, const ed_pt *p, const fp2 *ypx2, const fp2 *ymx2, const fp2 *z2, const fp2 *t2d2,
+                           int need_t, int sub)
+{
+    fp2 A, B, C, D, E, F, G, H, t;
+    fp2_sub_nc(&t, &p->Y, &p->X);          /* < 2^51 + 2^22 + 2^53 */
+    fp2_mul(&A, &t, sub ? ypx2 : ymx2);    /* -q = (-x2, y2): y + x and y - x swap, 2 D t2 changes sign */
+    fp2_add_nc(&t, &p->Y, &p->X);          /* < 2^52 + 2^23 */
+    fp2_mul(&B, &t, sub ? ymx2 : ypx2);
+    fp2_mul(&C, &p->T, t2d2);
+    if (z2) { fp2_mul(&D, &p->Z, z2); fp2_add_nc(&D, &D, &D); } else fp2_add_nc(&D, &p->Z, &p->Z);   /* < 2^52 + 2^23 */
+    fp2_sub_nc(&E, &B, &A);                /* E = 2 (X1 y2 + Y1 x2)   < 2^51 + 2^22 + 2^53 */
+    fp2_add_nc(&H, &B, &A);                /* H = 2 (Y1 y2 + X1 x2)   < 2^52 + 2^23 */
+    if (!sub) { fp2_sub_nc(&F, &D, &C); fp2_add_nc(&G, &D, &C); }
+    else      { fp2_add_nc(&F, &D, &C); fp2_sub_nc(&G, &D, &C); }
+    /* F, G                                                           < 2^52 + 2^23 + 2^53 */
+    fp2_mul(&r->X, &E, &F);
+    fp2_mul(&r->Y, &G, &H);
+    fp2_mul(&r->Z, &F, &G);
+    if (need_t) fp2_mul(&r->T, &E, &H);
+}
+
+static void e2_to_cached(e2_cached *r, const ed_pt *p)
+{
+    fp2_add(&r->YpX, &p->Y, &p->X);
+    fp2_sub(&r->YmX, &p->Y, &p->X);
+    r->Z = p->Z;
+    fp2_mul(&r->T2d, &p->T, &E2_D2);
+}
+
+/* phi: X' = nx dy, Y' = ny dx, Z' = dx dy, T' = nx ny with
+ * nx = kappa X (Z^2 - rho^2 Y^2), dx = Z (Z^2 + rho Y^2), ny = Z^2 - rho Y^2, dy = (1 - rho) Y Z.  2S + 11M */
+void ed_phi(ed_pt *r, const ed_pt *p)
+{
+    fp2 YY, ZZ, u, v, nx, dx, ny, dy, t;
+    fp2_sqr(&YY, &p->Y);
+    fp2_sqr(&ZZ, &p->Z);
+    fp2_mul(&u, &YY, &E2_RHO);
+    fp2_mul(&v, &YY, &E2_RHO2);
+    fp2_sub(&ny, &ZZ, &u);
+    fp2_mul(&dy, &p->Y, &p->Z); fp2_mul(&dy, &dy, &E2_C1);
+    fp2_sub(&t, &ZZ, &v); fp2_mul(&nx, &p->X, &E2_KAPPA); fp2_mul(&nx, &nx, &t);
+    fp2_add(&t, &ZZ, &u); fp2_mul(&dx, &p->Z, &t);
+    fp2_mul(&r->X, &nx, &dy);
+    fp2_mul(&r->Y, &ny, &dx);
+    fp2_mul(&r->Z, &dx, &dy);
+    fp2_mul(&r->T, &nx, &ny);
+}
+
+/* phihat: X = c X' dn, Y = Y' nm, Z = Y' dn, T = c X' nm with dn = Y'^2 - rho X'^2, nm = X'^2 - Y'^2 + 2 Z'^2.
+ * 3S + 6M.  Y' and dn do not vanish on points of odd order. */
+void ed_phihat(ed_pt *r, const ed_pt *p)
+{
+    fp2 XX, YY, ZZ, dn, nm, cx, Y = p->Y;                /* r may be p */
+    fp2_sqr(&XX, &p->X);
+    fp2_sqr(&YY, &p->Y);
+    fp2_sqr(&ZZ, &p->Z);
+    fp2_mul(&dn, &XX, &E2_RHO); fp2_sub(&dn, &YY, &dn);
+    fp2_sub(&nm, &XX, &YY); fp2_add(&ZZ, &ZZ, &ZZ); fp2_add(&nm, &nm, &ZZ);
+    fp2_mul(&cx, &p->X, &E2_CHAT);
+    fp2_mul(&r->X, &cx, &dn);
+    fp2_mul(&r->Y, &Y, &nm);
+    fp2_mul(&r->Z, &Y, &dn);
+    fp2_mul(&r->T, &cx, &nm);
+}
+
 /* psi(x, y) = ( K1 (1 - yb^2) / (xb yb), (K - xb^2) / (K + xb^2) ), xb, yb the conjugates */
 void ed_psi(ed_pt *r, const ed_pt *p)
 {
@@ -260,6 +352,15 @@ ED_INLINE void fp2_cneg_nc(fp2 *x, uint64_t m)
     }
 }
 
+/* swap x and y when m is all ones */
+ED_INLINE void fp2_cswap(fp2 *x, fp2 *y, uint64_t m)
+{
+    for (int l = 0; l < 5; l++) {
+        uint64_t t = m & (x->a.v[l] ^ y->a.v[l]), u = m & (x->b.v[l] ^ y->b.v[l]);
+        x->a.v[l] ^= t; y->a.v[l] ^= t; x->b.v[l] ^= u; y->b.v[l] ^= u;
+    }
+}
+
 /* four 64-bit words (canonical value, little endian) -> five 51-bit limbs */
 ED_INLINE void fp_unpack(fp *o, const uint64_t w[4])
 {
@@ -273,7 +374,8 @@ ED_INLINE void fp_unpack(fp *o, const uint64_t w[4])
 /* ------------------------------------------------------------------ fixed base, constant time
  * k = sum_{i < n} d_i 2^i with d_i = 2 e_i - 1 in {-1, +1}, e = (k + 2^n - 1)/2 mod N, n = BLOCKS*TEETH*SPACING.
  * Bit (b*TEETH + j)*SPACING + i of e is tooth j of block b at iteration i; a block adds or subtracts one
- * table entry, the sign being given by the top tooth. */
+ * table entry, the sign being given by the top tooth.  The comb runs on E' with G' = phi([1/2] G), and
+ * phihat(sum) = [k]G. */
 void ed_base_mul(ed_pt *r, const uint64_t k[SC_LIMBS])
 {
     uint64_t e[SC_LIMBS + 1];
@@ -282,11 +384,11 @@ void ed_base_mul(ed_pt *r, const uint64_t k[SC_LIMBS])
     e[SC_LIMBS] = 0;
     ed_identity(&q);
     for (int i = ED_COMB_SPACING - 1; i >= 0; i--) {
-        if (i != ED_COMB_SPACING - 1) dbl_core(&q, &q, 1);
+        if (i != ED_COMB_SPACING - 1) e2_dbl_core(&q, &q, 1);
         for (int b = 0; b < ED_COMB_BLOCKS; b++) {
             unsigned bits = 0, neg, idx;
             uint64_t w[ED_COMB_ENTRY_WORDS], m;
-            fp2 x, y, dt;
+            fp2 ypx, ymx, xy2d;
             for (int j = 0; j < ED_COMB_TEETH; j++) {
                 unsigned pos = (unsigned)((b * ED_COMB_TEETH + j) * ED_COMB_SPACING + i);
                 bits |= (unsigned)((e[pos >> 6] >> (pos & 63)) & 1) << j;
@@ -294,15 +396,15 @@ void ed_base_mul(ed_pt *r, const uint64_t k[SC_LIMBS])
             neg = 1 ^ (bits >> (ED_COMB_TEETH - 1));
             idx = (bits ^ (0u - neg)) & ((1u << (ED_COMB_TEETH - 1)) - 1);
             ct_lookup24(w, (const uint64_t *)ED_COMB[b], 1u << (ED_COMB_TEETH - 1), idx);
-            fp_unpack(&x.a, w); fp_unpack(&x.b, w + 4); fp_unpack(&y.a, w + 8); fp_unpack(&y.b, w + 12);
-            fp_unpack(&dt.a, w + 16); fp_unpack(&dt.b, w + 20);
-            /* negated entry: x and d x y replaced by 4p - x and 4p - d x y */
+            fp_unpack(&ypx.a, w); fp_unpack(&ypx.b, w + 4); fp_unpack(&ymx.a, w + 8); fp_unpack(&ymx.b, w + 12);
+            fp_unpack(&xy2d.a, w + 16); fp_unpack(&xy2d.b, w + 20);
+            /* negated entry: y + x and y - x swapped, 2 D x y replaced by 4p - 2 D x y */
             m = (uint64_t)0 - (uint64_t)neg;
-            fp2_cneg_nc(&x, m); fp2_cneg_nc(&dt, m);
-            add_core(&q, &q, &x, &y, NULL, &dt, (b != ED_COMB_BLOCKS - 1) || (i == 0), 0);
+            fp2_cswap(&ypx, &ymx, m); fp2_cneg_nc(&xy2d, m);
+            e2_add_core(&q, &q, &ypx, &ymx, NULL, &xy2d, b != ED_COMB_BLOCKS - 1, 0);
         }
     }
-    *r = q;
+    ed_phihat(r, &q);
 }
 
 /* ------------------------------------------------------------------ images of a point by 1, psi, Psi, psi o Psi */
@@ -323,13 +425,14 @@ static void images(ed_pt im[4], const fp2 *x, const fp2 *y)
 
 void ed_mul(ed_pt *r, const uint64_t k[SC_LIMBS], const fp2 *x, const fp2 *y)
 {
-    uint64_t ks[4][SC_MINI_LIMBS], even, m;
+    uint64_t kh[SC_LIMBS], ks[4][SC_MINI_LIMBS], even, m;
     uint8_t col[ED_MUL_DIGITS], sgn[ED_MUL_DIGITS];
     ed_pt im[4], t, q;
-    ed_cached tab[8], e, c0;
+    e2_cached tab[8], e, c0;
 
-    _Static_assert(sizeof(ed_cached) == 40 * sizeof(uint64_t), "cached point of 40 words");
-    sc_decompose(ks, k);
+    _Static_assert(sizeof(e2_cached) == 40 * sizeof(uint64_t), "cached point of 40 words");
+    sc_half(kh, k);                                         /* phihat doubles: run [k/2] on E' */
+    sc_decompose(ks, kh);
     even = 1 ^ (ks[0][0] & 1);
     ks[0][0] |= 1;
     for (int i = 0; i < ED_MUL_DIGITS; i++) {
@@ -352,25 +455,26 @@ void ed_mul(ed_pt *r, const uint64_t k[SC_LIMBS], const fp2 *x, const fp2 *y)
         }
     }
     images(im, x, y);
-    ed_to_cached(&c0, &im[0]);
+    for (int j = 0; j < 4; j++) ed_phi(&im[j], &im[j]);
+    e2_to_cached(&c0, &im[0]);
     tab[0] = c0;
     for (unsigned i = 1; i < 8; i++) {
         unsigned low = i & (0u - i), b = low - (low >> 2);       /* 1, 2, 4 -> image 1, 2, 3 */
-        add_core(&t, &im[b], &tab[i ^ low].X, &tab[i ^ low].Y, &tab[i ^ low].Z, &tab[i ^ low].dT, 1, 0);
-        ed_to_cached(&tab[i], &t);
+        e2_add_core(&t, &im[b], &tab[i ^ low].YpX, &tab[i ^ low].YmX, &tab[i ^ low].Z, &tab[i ^ low].T2d, 1, 0);
+        e2_to_cached(&tab[i], &t);
     }
     ed_identity(&q);
     for (int i = ED_MUL_DIGITS - 1; i >= 0; i--) {
-        if (i != ED_MUL_DIGITS - 1) dbl_core(&q, &q, 1);
+        if (i != ED_MUL_DIGITS - 1) e2_dbl_core(&q, &q, 1);   /* the addition that follows reads T */
         ct_lookup40((uint64_t *)&e, (const uint64_t *)tab, 8, col[i]);
         m = (uint64_t)0 - (uint64_t)sgn[i];
-        fp2_cneg_nc(&e.X, m); fp2_cneg_nc(&e.dT, m);
-        add_core(&q, &q, &e.X, &e.Y, &e.Z, &e.dT, i == 0, 0);
+        fp2_cswap(&e.YpX, &e.YmX, m); fp2_cneg_nc(&e.T2d, m);
+        e2_add_core(&q, &q, &e.YpX, &e.YmX, &e.Z, &e.T2d, i == 0, 0);
     }
-    /* correction of the forced parity: q - P when k_0 was even */
-    add_core(&t, &q, &c0.X, &c0.Y, &c0.Z, &c0.dT, 1, 1);
-    fp2_cmov(&q.X, &t.X, even); fp2_cmov(&q.Y, &t.Y, even); fp2_cmov(&q.Z, &t.Z, even); fp2_cmov(&q.T, &t.T, even);
-    *r = q;
+    /* correction of the forced parity: q - P' when k_0 was even */
+    e2_add_core(&t, &q, &c0.YpX, &c0.YmX, &c0.Z, &c0.T2d, 0, 1);
+    fp2_cmov(&q.X, &t.X, even); fp2_cmov(&q.Y, &t.Y, even); fp2_cmov(&q.Z, &t.Z, even);
+    ed_phihat(r, &q);
 }
 
 /* ------------------------------------------------------------------ double multiplication, variable time
@@ -400,30 +504,33 @@ static int wnaf(int16_t digits[WNAF_MAX], const uint64_t k[SC_MINI_LIMBS], int w
 
 void ed_double_mul_vartime(ed_pt *r, const uint64_t s[SC_LIMBS], const uint64_t h[SC_LIMBS], const fp2 *ax, const fp2 *ay)
 {
-    uint64_t ks[8][SC_MINI_LIMBS];
+    uint64_t ks[8][SC_MINI_LIMBS], hh[SC_LIMBS];
     int16_t naf[8][WNAF_MAX];
     int len[8], top = 0;
     ed_pt im[4], d2, t, q;
-    ed_cached ta[4][1 << (WNAF_A_WINDOW - 2)], c2;
+    e2_cached ta[4][1 << (WNAF_A_WINDOW - 2)], c2;
     fp2 nx;
 
+    /* phihat(sum s_j G'_j + sum h'_j phi(-A_j)) = [s]G - [2 h']A, so h' = h/2 mod N */
     sc_decompose(ks, s);
-    sc_decompose(ks + 4, h);
+    sc_half(hh, h);
+    sc_decompose(ks + 4, hh);
     for (int j = 0; j < 8; j++) {
         len[j] = wnaf(naf[j], ks[j], j < 4 ? ED_WNAF_G_WINDOW : WNAF_A_WINDOW);
         if (len[j] > top) top = len[j];
     }
-    /* odd multiples of the four images of -A */
+    /* odd multiples of the images of the four images of -A on E' */
     fp2_neg(&nx, ax);
     images(im, &nx, ay);
     for (int j = 0; j < 4; j++) {
-        dbl_core(&d2, &im[j], 1);
-        ed_to_cached(&c2, &d2);
+        ed_phi(&im[j], &im[j]);
+        e2_dbl_core(&d2, &im[j], 1);
+        e2_to_cached(&c2, &d2);
         t = im[j];
-        ed_to_cached(&ta[j][0], &t);
+        e2_to_cached(&ta[j][0], &t);
         for (int i = 1; i < (1 << (WNAF_A_WINDOW - 2)); i++) {
-            add_core(&t, &t, &c2.X, &c2.Y, &c2.Z, &c2.dT, 1, 0);
-            ed_to_cached(&ta[j][i], &t);
+            e2_add_core(&t, &t, &c2.YpX, &c2.YmX, &c2.Z, &c2.T2d, 1, 0);
+            e2_to_cached(&ta[j][i], &t);
         }
     }
     ed_identity(&q);
@@ -431,20 +538,20 @@ void ed_double_mul_vartime(ed_pt *r, const uint64_t s[SC_LIMBS], const uint64_t 
         int idx[8], cnt = 0;
         for (int j = 0; j < 8; j++)
             if (i < len[j] && naf[j][i]) idx[cnt++] = j;
-        dbl_core(&q, &q, cnt != 0 || i == 0);
+        e2_dbl_core(&q, &q, cnt != 0);
         for (int c = 0; c < cnt; c++) {
-            /* T is needed by the next addition of this iteration, and by the caller at the very end */
-            int j = idx[c], d = naf[j][i], neg = d < 0, m = ((neg ? -d : d) - 1) >> 1, need_t = c != cnt - 1 || i == 0;
+            /* T is needed by the next addition of this iteration only; phihat does not use it */
+            int j = idx[c], d = naf[j][i], neg = d < 0, m = ((neg ? -d : d) - 1) >> 1, need_t = c != cnt - 1;
             if (j < 4) {
-                const ed_pre *e = &ED_WNAF_G[j][m];
-                add_core(&q, &q, &e->x, &e->y, NULL, &e->dt, need_t, neg);
+                const e2_niels *e = &ED_WNAF_G[j][m];
+                e2_add_core(&q, &q, &e->ypx, &e->ymx, NULL, &e->xy2d, need_t, neg);
             } else {
-                const ed_cached *e = &ta[j - 4][m];
-                add_core(&q, &q, &e->X, &e->Y, &e->Z, &e->dT, need_t, neg);
+                const e2_cached *e = &ta[j - 4][m];
+                e2_add_core(&q, &q, &e->YpX, &e->YmX, &e->Z, &e->T2d, need_t, neg);
             }
         }
     }
-    *r = q;
+    ed_phihat(r, &q);
 }
 
 /* ------------------------------------------------------------------ precomputed tables of the on-chain verifiers */

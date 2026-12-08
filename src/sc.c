@@ -156,3 +156,14 @@ void sc_decompose(uint64_t k[4][SC_MINI_LIMBS], const uint64_t a[SC_LIMBS])
         k[j][0] = acc[0]; k[j][1] = acc[1]; k[j][2] = acc[2];
     }
 }
+
+void sc_half(uint64_t r[SC_LIMBS], const uint64_t a[SC_LIMBS])
+{
+    uint64_t m = (uint64_t)0 - (a[0] & 1), t[SC_LIMBS], carry = 0;
+    for (int i = 0; i < SC_LIMBS; i++) {
+        unsigned __int128 v = (unsigned __int128)a[i] + (SC_N[i] & m) + carry;
+        t[i] = (uint64_t)v; carry = (uint64_t)(v >> 64);
+    }
+    for (int i = 0; i < SC_LIMBS - 1; i++) r[i] = (t[i] >> 1) | (t[i + 1] << 63);
+    r[SC_LIMBS - 1] = (t[SC_LIMBS - 1] >> 1) | (carry << 63);
+}

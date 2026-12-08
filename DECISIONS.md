@@ -20,6 +20,8 @@ verification [s]G - [h]A == R, deterministic nonce.
 
 Decision: twisted Edwards model of section 3.2.2 (a = sqrt 2, d = d'), extended coordinates,
 `add-2008-hwcd` and `dbl-2008-hwcd`. Multiplication by a is a swap and a doubling.
+Since v0.5.0 the C scalar multiplications run on a 2-isogenous model with a = -1 (ADR-030); keys,
+signatures and the contracts stay on this model.
 
 a and d are non-squares, so the unified addition law is not complete on the whole curve: its exceptional
 cases involve the points at infinity, which have order 2 (E(F_p2) = Z_N x Z_2 x Z_2). Inside the subgroup
@@ -316,6 +318,60 @@ Barrett reduction modulo n with mu = floor(2^1152 / n).
 - The comparison machine changed between v0.3.0 (Xeon 2.30 GHz) and v0.4.0 (Xeon 2.10 GHz, AVX-512 and
   IFMA present but unused): QtEd verification is 223k cycles on the first and 246k on the second.
 
+## ADR-030: scalar multiplications on a 2-isogenous curve with a = -1 (v0.5.0)
+
+On E (a = sqrt 2) a mixed addition costs 8M and an addition with a projective entry 9M, T included: the
+term Y1 y2 - a X1 x2 needs a product of its own. With a = -1, add-2008-hwcd-3 gets X1 y2 + Y1 x2 and
+Y1 y2 + X1 x2 from the two products (Y1 - X1)(y2 - x2) and (Y1 + X1)(y2 + x2): 7M and 8M. The doubling
+is 4M + 4S on both.
+
+E has no model with a = -1 or a = 1. Both are squares in F_p2, a square a puts the point (1/sqrt a, 0) of
+order 4 on the curve, and E(F_p2) = Z_N x Z_2 x Z_2 has no point of order 4. The curve E' reached from E
+by the 2-isogeny phi has E'(F_p2) = Z_N x Z_4 and the model
+
+    E' : -x^2 + y^2 = 1 + D x^2 y^2,   D = (1 - rho)^2 / (4 rho),   rho^2 = d / a,
+
+with D not a square, so its addition law is complete. phi and its dual phihat (formulas in the README)
+were found by solving for the rational maps of degree 2 over F_p2; the generator checks
+phihat o phi = [2] and phi o phihat = [2] on random points, and the C tests check phihat o phi = [2] and
+the homomorphism property. rho and kappa are the square roots with sgn0 = 0.
+
+Decision: keys, signatures, encodings, known answers and the contracts stay on E. The C scalar
+multiplications run on E' and end with phihat (3S + 6M):
+
+- [k]G: the comb and wNAF tables hold combinations of G'_j = phi([(N + 1)/2] G_j) as (y + x, y - x,
+  2 D x y), same sizes as before (102 KiB, 240 KiB), so phihat(sum k_j G'_j) = [k]G with the scalars of E.
+- [k]P and [s]G - [h]A: the scalar is halved modulo N (`sc_half`: N added under a mask when it is odd,
+  then a shift, the carry becoming bit 511; constant time, result below 2^512). The four images of the
+  point are computed on E (ADR-004) and mapped by phi (2S + 11M each); the tables hold
+  (Y + X, Y - X, Z, 2 D T).
+- T is computed only when the next operation reads it, as in ADR-018.
+
+Measured, cycles: phi 1.1k, phihat 0.73k, mixed addition 690 on E and 605 on E', addition 795 and 735,
+doubling 590 on both. Whole operations, best of nine alternating rounds of v0.4.0 and v0.5.0 on one core
+(Xeon 2.10 GHz, gcc 13.3, -O2):
+
+| | v0.4.0, E | v0.5.0, E' | best | median |
+|---|---|---|---|---|
+| `ed_base_mul` | 72.8k | 64.9k | -10.9% | -8.4% |
+| `ed_mul` | 195.4k | 183.9k | -5.9% | -2.7% |
+| `ed_double_mul_vartime` | 218.3k | 210.0k | -3.8% | -9.5% |
+| `qted_keygen` | 79.6k | 75.1k | -5.7% | -8.5% |
+| `qted_sign_keypair` | 83.9k | 78.1k | -6.9% | -4.9% |
+| `qted_verify` | 214.3k | 203.7k | -4.9% | -4.3% |
+| `qted_point_mul` (subgroup test included) | 209.9k | 208.0k | -0.9% | -2.8% |
+
+A variable-base operation pays four phi and one phihat (5.2k cycles) against about 85 cycles saved per
+addition, which is why it gains less than the comb.
+
+Consequence for keys outside the subgroup. phihat o phi = [2] removes a component of order 2: for
+A = A0 + T, T of order 2, the C verification computes [s]G - [h]A0, where v0.4.0 and the contracts
+compute [s]G minus the sum of h_j psi_j(A) (psi and Psi do not act as [lambda] and [mu] on T). The
+decisions coincide on keys of order N, which ADR-002 already requires through `qted_pk_is_valid`; the C
+test covers the key A + (0, -1). R stays on E and is compared exactly: mapping R by phi and comparing on
+E' would also accept R + T0, T0 the point of order 2 in the kernel of phi, a second encoding of the same
+signature.
+
 ## Options left out
 
 C code (v0.3.0), with the costs measured in ADR-015 to ADR-020:
@@ -340,3 +396,11 @@ P-521 code (v0.4.0), with the costs measured in ADR-025 to ADR-027:
 | variable-time inversion for public values (s^-1 of the ECDSA verification) | about -1.5% on ECDSA verification | a second inversion routine |
 | RFC 6979 nonces | deterministic signatures identical to other implementations | HMAC-SHA-512, a few microseconds per signature |
 | complete formulas | no fallback path | +18% on [k]G, +50% on the variable-base multiplications |
+
+Internal model (v0.5.0), see ADR-030:
+
+| option | expected effect | cost |
+|---|---|---|
+| endomorphisms of E' acting as lambda and mu, so that the point goes through phi once | three phi less, about 3.3k cycles, -1.5% on verify and [k]P | formulas on E' (degree 2 and 11) to find, if E' has them; not worked out |
+| keys and signatures encoded on E' | no phi or phihat, 0.7k to 5.2k cycles per operation | a different scheme: new known answers, new contracts |
+| contracts on E' | one F_p2 product out of eight or nine per addition | new table format and checker, tables of registered keys rebuilt; gas not measured |

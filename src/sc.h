@@ -18,4 +18,6 @@ int  sc_is_canonical_vartime(const uint64_t a[SC_LIMBS]);                    /* 
 void sc_comb_recode(uint64_t e[SC_LIMBS], const uint64_t a[SC_LIMBS], const uint64_t c[SC_LIMBS]);
 /* a < 2^512 -> k[0..3] in [0, 2^129) with a = k0 + k1 lambda + k2 mu + k3 lambda mu (mod N) */
 void sc_decompose(uint64_t k[4][SC_MINI_LIMBS], const uint64_t a[SC_LIMBS]);
+/* r = a / 2 mod N as an integer below 2^512: (a + (a odd) N) / 2, for any a < 2^512, constant time */
+void sc_half(uint64_t r[SC_LIMBS], const uint64_t a[SC_LIMBS]);
 #endif
